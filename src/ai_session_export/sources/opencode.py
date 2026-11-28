@@ -8,6 +8,7 @@ from typing import Any
 from ..markdown import render_markdown
 from ..models import MessageTurn, SessionRecord
 from ..utils import (
+    ArchiveClaimIndex,
     archived_session_id,
     ms_to_date,
     resolve_output_path,
@@ -39,6 +40,7 @@ def _resolve_archive_path(
     record: SessionRecord,
     *,
     dry_run: bool,
+    archive_index: ArchiveClaimIndex,
 ) -> Path:
     """Pick the archive file to (re)write for a session.
 
@@ -55,7 +57,9 @@ def _resolve_archive_path(
             if dry_run:
                 return mapped
             return resolve_output_path(output_dir, previous, record.date, record.title)
-    return session_aware_output_path(output_dir, session_id, record.date, record.title)
+    return session_aware_output_path(
+        output_dir, session_id, record.date, record.title, archive_index=archive_index
+    )
 
 
 def load_opencode_session_messages(
@@ -178,6 +182,9 @@ def export_opencode(
     overwritten = 0
     skipped_shrunk = 0
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Each source session is processed once; newly written files are already
+    # considered by the live filename collision checks for subsequent sessions.
+    archive_index = ArchiveClaimIndex(output_dir)
 
     for row in rows:
         scanned += 1
@@ -219,7 +226,7 @@ def export_opencode(
             models_used=models,
         )
         output_path = _resolve_archive_path(
-            output_dir, session_entries, session_id, record, dry_run=dry_run
+            output_dir, session_entries, session_id, record, dry_run=dry_run, archive_index=archive_index
         )
         candidate_bytes = render_markdown(record).encode("utf-8")
         wrote = False
