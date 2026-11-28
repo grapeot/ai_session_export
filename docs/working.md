@@ -1,5 +1,10 @@
 ## Changelog
 
+### 2026-11-28
+
+- OpenCode reuses a lazy, in-memory archive ownership index for same-day lookups during each export. It preserves filename collision checks and reuses existing archives when sessions are retitled, without changing the on-disk state or Markdown format.
+- Regression: a synthetic batch with new sessions, duplicate titles, and a retitled archived session uses one directory enumeration instead of 21.
+
 ### 2026-11-14
 
 - Issue #18: `claude_code._iter_jsonl()` decodes UTF-8 per physical line, recovers leading NUL padding, skips malformed JSON/non-object records, and records file/line diagnostics without transcript contents. Session parse failures are isolated; history JSONL uses the same reader.
@@ -143,6 +148,8 @@
 - Added `docs/` with `prd.md`, `rfc.md`, `test.md`, and this file.
 
 ## Lessons Learned
+
+- Measure batch-level filesystem work by counting directory enumerations. A single lookup can look inexpensive while one full scan per new session dominates a large incremental export.
 
 - Metadata-only changes (WorkBuddy rename, delete) touch the app database, not the transcript, so an mtime-only skip check misses them; give such sources a DB fingerprint in state.
 

@@ -110,12 +110,47 @@ def claim_archive_file(
     return None
 
 
+class ArchiveClaimIndex:
+    """Reuse same-day archive ownership lookups within one export batch."""
+
+    def __init__(self, output_dir: Path) -> None:
+        self.output_dir = output_dir
+        self._paths_by_day: dict[str, list[Path]] | None = None
+        self._owners_by_day: dict[str, dict[str, Path]] = {}
+
+    def claim(self, session_id: str, prefix: str) -> Path | None:
+        if self._paths_by_day is None:
+            paths_by_day: dict[str, list[Path]] = {}
+            try:
+                for path in sorted(self.output_dir.iterdir(), key=lambda item: item.name):
+                    if path.name.endswith(".md") and path.is_file():
+                        paths_by_day.setdefault(path.name[:8], []).append(path)
+            except OSError:
+                return None
+            self._paths_by_day = paths_by_day
+
+        if prefix not in self._owners_by_day:
+            owners: dict[str, Path] = {}
+            for path in self._paths_by_day.get(prefix, []):
+                owner = archived_session_id(path)
+                if owner is not None:
+                    owners.setdefault(owner, path)
+            self._owners_by_day[prefix] = owners
+
+        claimed = self._owners_by_day[prefix].get(session_id)
+        if claimed is not None and archived_session_id(claimed) != session_id:
+            return claim_archive_file(self.output_dir, session_id, prefix, same_day_only=True)
+        return claimed
+
+
 def session_aware_output_path(
     output_dir: Path,
     session_id: str,
     date_ymd: str,
     title: str,
     max_candidates: int = 512,
+    *,
+    archive_index: ArchiveClaimIndex | None = None,
 ) -> Path:
     """Resolve the archive path for a session that may already be exported.
 
@@ -135,7 +170,11 @@ def session_aware_output_path(
     counter = 2
     while counter <= max_candidates:
         if not candidate.exists():
-            claimed = claim_archive_file(output_dir, session_id, prefix=prefix, same_day_only=True)
+            claimed = (
+                archive_index.claim(session_id, prefix)
+                if archive_index is not None
+                else claim_archive_file(output_dir, session_id, prefix=prefix, same_day_only=True)
+            )
             if claimed is not None:
                 return claimed
             return candidate

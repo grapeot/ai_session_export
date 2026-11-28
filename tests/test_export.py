@@ -809,6 +809,45 @@ def test_opencode_continued_session_overwrites_same_file(tmp_path: Path) -> None
     assert "one more turn" in content
 
 
+def test_opencode_batch_reuses_archive_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "opencode.db"
+    _seed_opencode_db(db_path)
+    out = tmp_path / "out"
+    kwargs = dict(db_path=db_path, full=False, dry_run=False, since_date=None)
+    export_opencode(out, {"opencode": {}}, **kwargs)
+    original = next(out.iterdir())
+    ts = int(datetime(2026, 6, 29, 10, 0).timestamp() * 1000)
+    batch = range(20)
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE session SET title = 'Retitled fixture' WHERE id = 'ses_fixture'")
+        db.executemany(
+            "INSERT INTO session VALUES (?, ?, ?, ?)",
+            [(f"ses_new_{i}", "Repeated title", "", ts + i) for i in batch],
+        )
+    _append_opencode_turn(db_path, "ses_fixture", "fixture_late", "user", "After rename", ts)
+    for i in batch:
+        _append_opencode_turn(db_path, f"ses_new_{i}", f"msg_new_{i}", "user", f"Turn {i}", ts + i)
+    for i in range(100):
+        (out / f"20260629_existing_{i}.md").write_text(f"---\nsession_id: ses_old_{i}\n---\n")
+
+    original_iterdir = Path.iterdir
+    scans = 0
+
+    def count_scans(path: Path):
+        nonlocal scans
+        if path == out:
+            scans += 1
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", count_scans)
+    result = export_opencode(out, {"opencode": {}}, **kwargs)
+    assert result["exported"] == len(batch) + 1
+    assert result["overwritten"] == 1
+    assert "After rename" in original.read_text()
+    assert len(list(out.glob("20260629_Repeated_title*.md"))) == len(batch)
+    assert scans <= 1, f"Enumerated the same archive directory {scans} times in one batch"
+
+
 def test_opencode_incremental_selection_uses_message_time(tmp_path: Path) -> None:
     db_path = tmp_path / "opencode.db"
     _seed_opencode_db(db_path)
