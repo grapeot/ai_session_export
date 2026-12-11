@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -38,3 +40,18 @@ def save_state(state: dict[str, Any], state_file: Path) -> None:
     temp_file = state_file.with_name(f".{state_file.name}.tmp")
     temp_file.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temp_file.replace(state_file)
+
+
+@contextmanager
+def state_lock(state_file: Path, *, dry_run: bool):
+    """Serialize CLI writers of a shared archive on POSIX."""
+    if dry_run or os.name != "posix":
+        yield
+        return
+    import fcntl
+
+    state_file = state_file.resolve()
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    with state_file.with_name(state_file.name + ".lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
