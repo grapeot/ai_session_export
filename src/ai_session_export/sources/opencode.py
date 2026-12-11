@@ -11,6 +11,7 @@ from ..models import MessageTurn, SessionRecord
 from ..utils import (
     ArchiveClaimIndex,
     archived_session_id,
+    atomic_write_archive,
     ms_to_date,
     resolve_output_path,
     session_aware_output_path,
@@ -284,7 +285,7 @@ def export_opencode(
         # prior value so the completing turn re-renders.
         new_watermark = max(watermark, created_activity)
         if wrote and not dry_run:
-            output_path.write_bytes(candidate_bytes)
+            atomic_write_archive(output_path, candidate_bytes)
         if not dry_run:
             session_entries[session_id] = {
                 "watermark": int(new_watermark),

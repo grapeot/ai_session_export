@@ -6,6 +6,8 @@ import pytest
 from ai_session_export import cli
 from ai_session_export.sources import opencode
 from ai_session_export.state import state_lock
+from ai_session_export.utils import atomic_write_archive
+from pathlib import Path
 
 
 NOW = 1_800_000_000_000
@@ -116,3 +118,20 @@ def test_state_lock_rejects_second_writer_without_blocking_dry_run(tmp_path):
             assert not path.exists()
         with pytest.raises(BlockingIOError), state_lock(path, dry_run=False):
             pytest.fail("a second writer was allowed")
+
+
+def test_interrupted_archive_publish_leaves_previous_file(tmp_path, monkeypatch):
+    output = tmp_path / "session.md"
+    output.write_bytes(b"complete original archive")
+
+    def fail_replace(self, target):
+        raise OSError("injected publish failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_replace)
+        with pytest.raises(OSError, match="injected"):
+            atomic_write_archive(output, b"replacement")
+    assert output.read_bytes() == b"complete original archive"
+    assert list(tmp_path.iterdir()) == [output]
+    atomic_write_archive(output, b"replacement")
+    assert output.read_bytes() == b"replacement"

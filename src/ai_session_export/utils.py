@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from datetime import date, datetime
 from pathlib import Path
 
@@ -16,6 +17,19 @@ SUBAGENT_PATTERNS = (
     "@momus subagent",
 )
 SYSTEM_PREFIXES = ("find ", "search ", "explore ")
+
+
+def atomic_write_archive(path: Path, content: bytes) -> None:
+    """Readers see either the previous complete archive or the new one."""
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".archive-export-", delete=False) as handle:
+            temp_path = Path(handle.name)
+            handle.write(content)
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def sanitize_filename(title: str, max_length: int = 80) -> str:
