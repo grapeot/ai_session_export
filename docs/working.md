@@ -4,6 +4,7 @@
 
 - Added `--source diary` (OpenCode, Claude Code, Antigravity) and `--opencode-fast`. Fast mode selects OpenCode candidates by session activity timestamp before reading messages, with an independent run-start cursor, a 30-minute overlap, and pending transcript retries. Keep the regular scan as periodic reconciliation.
 - CLI writers sharing a state path now take a non-blocking lock on POSIX so a scheduled reconciliation and a quick refresh cannot overwrite each other's state.
+- Publish OpenCode and Antigravity archive files atomically, so an interrupted refresh cannot leave a truncated Markdown file for readers.
 
 ### 2026-11-28
 

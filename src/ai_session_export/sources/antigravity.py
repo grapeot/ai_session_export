@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlparse
 
 from ..markdown import render_markdown
 from ..models import MessageTurn, SessionRecord
-from ..utils import parse_iso_timestamp, resolve_output_path, to_local_date, unique_output_path
+from ..utils import atomic_write_archive, parse_iso_timestamp, resolve_output_path, to_local_date, unique_output_path
 
 
 DEFAULT_ANTIGRAVITY_BRAIN_DIRS = {
@@ -1161,7 +1161,7 @@ def export_antigravity(
             else:
                 output_path = unique_output_path(output_dir, parsed.record.date, parsed.record.title)
             if not dry_run:
-                output_path.write_text(render_markdown(parsed.record), encoding="utf-8")
+                atomic_write_archive(output_path, render_markdown(parsed.record).encode("utf-8"))
                 sessions[session_id] = {
                     "status": "complete",
                     "latest_timestamp": parsed.latest_timestamp_ms,
