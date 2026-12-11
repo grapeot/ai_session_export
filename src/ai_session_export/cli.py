@@ -30,7 +30,7 @@ from .sources.dsh import DEFAULT_DSH_SESSIONS_DIR
 from .sources.gemini import DEFAULT_GEMINI_DIR, export_gemini
 from .sources.grok import DEFAULT_GROK_SESSIONS_DIR, export_grok
 from .sources.workbuddy import DEFAULT_WORKBUDDY_DB, DEFAULT_WORKBUDDY_PROJECT_DIRS, export_workbuddy
-from .state import load_state, save_state
+from .state import load_state, save_state, state_lock
 from .utils import date_from_cli
 
 
@@ -39,7 +39,7 @@ SECOND_MIND_JSON = BASE_DIR / "second_mind_export.json"
 STATE_FILE = BASE_DIR / ".export_state.json"
 DEFAULT_OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 
-SOURCE_CHOICES = ["all", "second-mind", "opencode", "claude-code", "antigravity", "codex", "cursor", "cursor-cli", "dsh", "gemini", "grok", "workbuddy"]
+SOURCE_CHOICES = ["all", "diary", "second-mind", "opencode", "claude-code", "antigravity", "codex", "cursor", "cursor-cli", "dsh", "gemini", "grok", "workbuddy"]
 ANTIGRAVITY_SURFACE_CHOICES = ["all", "2", "ide", "cli"]
 ANTIGRAVITY_STATUS_CHOICES = ["all", "active", "archived"]
 
@@ -68,6 +68,7 @@ def run_export(
     grok_sessions_dir: Path = DEFAULT_GROK_SESSIONS_DIR,
     workbuddy_project_dirs: tuple[Path, ...] | None = None,
     workbuddy_db: Path = DEFAULT_WORKBUDDY_DB,
+    opencode_fast: bool = False,
 ) -> list[dict[str, Any]]:
     state = load_state(state_file)
     results: list[dict[str, Any]] = []
@@ -83,7 +84,7 @@ def run_export(
                 since_date=since_date,
             )
         )
-    if source in {"opencode", "all"}:
+    if source in {"opencode", "all", "diary"}:
         results.append(
             export_opencode(
                 base_dir / "opencode",
@@ -92,9 +93,10 @@ def run_export(
                 full=full,
                 dry_run=dry_run,
                 since_date=since_date,
+                fast=opencode_fast,
             )
         )
-    if source in {"claude-code", "all"}:
+    if source in {"claude-code", "all", "diary"}:
         results.append(
             export_claude_code(
                 base_dir / "claude_code",
@@ -107,7 +109,7 @@ def run_export(
                 backfill_dir=claude_backfill_dir or base_dir / "claude_code_backfill",
             )
         )
-    if source in {"antigravity", "all"}:
+    if source in {"antigravity", "all", "diary"}:
         results.append(
             export_antigravity(
                 base_dir / "antigravity",
@@ -194,6 +196,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--source", choices=SOURCE_CHOICES, default="all")
     parser.add_argument("--full", action="store_true", help="Ignore state and export everything.")
     parser.add_argument("--dry-run", action="store_true", help="Show counts without writing files.")
+    parser.add_argument("--opencode-fast", action="store_true", help="Select recently updated OpenCode sessions before checking their transcripts (opencode or diary source).")
     parser.add_argument("--base-dir", type=Path, default=BASE_DIR, help="Override export output root for testing.")
     parser.add_argument("--state-file", type=Path, default=STATE_FILE, help="Override state file path for testing.")
     parser.add_argument("--second-mind-json", type=Path, default=SECOND_MIND_JSON, help="Override second mind JSON path.")
@@ -318,7 +321,10 @@ def parse_args() -> argparse.Namespace:
         help="Override the WorkBuddy workbuddy.db path (titles and archive status).",
     )
     parser.add_argument("--since-date", type=date_from_cli, help="Only export sessions on or after YYYY-MM-DD.")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.opencode_fast and (args.source not in {"opencode", "diary"} or args.full or args.since_date):
+        parser.error("--opencode-fast requires --source opencode or diary, without --full or --since-date")
+    return args
 
 
 def _resolve_cli_antigravity_roots(
@@ -415,7 +421,20 @@ def main() -> None:
             raise SystemExit(action_code)
         return
 
-    results = run_export(
+    try:
+        with state_lock(args.state_file, dry_run=args.dry_run):
+            results = _run_cli_export(args)
+    except BlockingIOError:
+        print("[export] another run is writing this export state", file=sys.stderr)
+        raise SystemExit(1) from None
+    for result in results:
+        _print_export_result(result, dry_run=args.dry_run)
+    if any(int(result.get("failed", 0)) for result in results):
+        raise SystemExit(1)
+
+
+def _run_cli_export(args: argparse.Namespace) -> list[dict[str, Any]]:
+    return run_export(
         args.source,
         full=args.full,
         dry_run=args.dry_run,
@@ -436,36 +455,28 @@ def main() -> None:
         workbuddy_project_dirs=tuple(args.workbuddy_dir) if getattr(args, "workbuddy_dir", None) else None,
         workbuddy_db=getattr(args, "workbuddy_db", DEFAULT_WORKBUDDY_DB),
         since_date=args.since_date,
+        opencode_fast=getattr(args, "opencode_fast", False),
     )
-    for result in results:
-        source = result["source"]
-        suffix = " (dry-run)" if args.dry_run else ""
-        if source == "second_mind":
-            print(f"[second_mind] exported={result['exported']} total={result['total']}{suffix}")
+
+
+def _print_export_result(result: dict[str, Any], *, dry_run: bool) -> None:
+    source = result["source"]
+    suffix = " (dry-run)" if dry_run else ""
+    if source == "second_mind":
+        print(f"[second_mind] exported={result['exported']} total={result['total']}{suffix}")
+        return
+    failed = int(result.get("failed", 0))
+    failure_summary = f" failed={failed}" if failed else ""
+    extra = ""
+    if source in {"claude_code", "opencode"}:
+        keys = ("skipped_lines", "recovered_lines", "skipped_shrunk") if source == "claude_code" else ("overwritten", "skipped_shrunk")
+        for key in keys:
+            if result.get(key):
+                extra += f" {key}={result[key]}"
+    print(f"[{source}] exported={result['exported']} scanned={result['scanned']}{failure_summary}{extra}{suffix}")
+    for warning in result.get("warnings", []):
+        if "surface" in warning:
+            print(f"[{source}:{warning['surface']}] line {warning['line']}: {warning['error']}", file=sys.stderr)
         else:
-            failed = int(result.get("failed", 0))
-            failure_summary = f" failed={failed}" if failed else ""
-            extra = ""
-            if source == "claude_code":
-                for key in ("skipped_lines", "recovered_lines", "skipped_shrunk"):
-                    if result.get(key):
-                        extra += f" {key}={result[key]}"
-            if source == "opencode":
-                overwritten = int(result.get("overwritten", 0))
-                skipped_shrunk = int(result.get("skipped_shrunk", 0))
-                if overwritten:
-                    extra += f" overwritten={overwritten}"
-                if skipped_shrunk:
-                    extra += f" skipped_shrunk={skipped_shrunk}"
-            print(f"[{source}] exported={result['exported']} scanned={result['scanned']}{failure_summary}{extra}{suffix}")
-            for warning in result.get("warnings", []):
-                if "surface" in warning:
-                    print(
-                        f"[{source}:{warning['surface']}] line {warning['line']}: {warning['error']}",
-                        file=sys.stderr,
-                    )
-                else:
-                    detail = warning.get("session_id", warning.get("path", ""))
-                    print(f"[{source}] {detail}: {warning['error']}", file=sys.stderr)
-    if any(int(result.get("failed", 0)) for result in results):
-        raise SystemExit(1)
+            detail = warning.get("session_id", warning.get("path", ""))
+            print(f"[{source}] {detail}: {warning['error']}", file=sys.stderr)

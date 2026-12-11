@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -17,15 +18,20 @@ from ..utils import (
 )
 
 
-def _session_activity_max(conn: sqlite3.Connection, session_id: str) -> int:
+FAST_BOOTSTRAP_MS = 2 * 60 * 60 * 1000
+FAST_OVERLAP_MS = 30 * 60 * 1000
+
+
+def _session_activity_max(conn: sqlite3.Connection, session_id: str, *, include_updates: bool = False) -> int:
     """Max timestamp across a session's message and part rows."""
 
+    stamp = "MAX(COALESCE(time_created, 0), COALESCE(time_updated, 0))" if include_updates else "COALESCE(time_created, 0)"
     row = conn.execute(
-        """
+        f"""
         SELECT MAX(t) FROM (
-            SELECT COALESCE(time_created, 0) AS t FROM message WHERE session_id = ?
+            SELECT {stamp} AS t FROM message WHERE session_id = ?
             UNION ALL
-            SELECT COALESCE(time_created, 0) FROM part WHERE session_id = ?
+            SELECT {stamp} FROM part WHERE session_id = ?
         )
         """,
         (session_id, session_id),
@@ -142,7 +148,10 @@ def export_opencode(
     full: bool,
     dry_run: bool,
     since_date: date | None,
+    fast: bool = False,
 ) -> dict[str, Any]:
+    if fast and (full or since_date is not None):
+        raise ValueError("fast OpenCode export cannot be combined with full or since_date")
     if not db_path.exists():
         raise FileNotFoundError(f"OpenCode database not found: {db_path}")
 
@@ -174,14 +183,32 @@ def export_opencode(
     default_watermark = int(opencode_state.get("default_watermark", 0))
 
     cursor = conn.cursor()
-    cursor.execute("SELECT id, title, directory, time_created FROM session ORDER BY time_created ASC")
-    rows = cursor.fetchall()
+    query = "SELECT id, title, directory, time_created FROM session"
+    order = " ORDER BY time_created ASC"
+    retry_ids: set[str] = set()
+    if fast:
+        started = time.time_ns() // 1_000_000
+        previous = int(opencode_state.get("fast_through_ms", 0))
+        cutoff = min(previous, started) - FAST_OVERLAP_MS if previous else started - FAST_BOOTSTRAP_MS
+        retry_ids = set(opencode_state.get("fast_retry_ids", []))
+        # Read one consistent SQLite snapshot; publish the start, not the end,
+        # so updates arriving during this pass are eligible next time.
+        conn.execute("BEGIN")
+        rows = cursor.execute(query + " WHERE time_updated >= ? OR time_created >= ?" + order, (cutoff, cutoff)).fetchall()
+        seen = {row["id"] for row in rows}
+        rows.extend(row for session_id in sorted(retry_ids - seen) if (row := cursor.execute(
+            query + " WHERE id = ?", (session_id,)
+        ).fetchone()) is not None)
+    else:
+        rows = cursor.execute(query + order).fetchall()
+    next_retries: set[str] = set()
 
     exported = 0
     scanned = 0
     overwritten = 0
     skipped_shrunk = 0
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        output_dir.mkdir(parents=True, exist_ok=True)
     # Each source session is processed once; newly written files are already
     # considered by the live filename collision checks for subsequent sessions.
     archive_index = ArchiveClaimIndex(output_dir)
@@ -199,8 +226,8 @@ def export_opencode(
 
         entry = session_entries.get(session_id)
         watermark = int(entry.get("watermark", default_watermark)) if isinstance(entry, dict) else default_watermark
-        activity_max = _session_activity_max(conn, session_id)
-        if not full and activity_max <= watermark:
+        activity_max = _session_activity_max(conn, session_id, include_updates=fast)
+        if not full and session_id not in retry_ids and activity_max <= watermark:
             # Cold session: record the probed watermark so the next run skips
             # the lookups. Retried sessions keep their watermark untouched.
             if not dry_run and entry is None:
@@ -208,10 +235,15 @@ def export_opencode(
             continue
 
         messages, models, user_count, ceiling, settled = load_opencode_session_messages(conn, session_id)
+        if fast and not settled:
+            next_retries.add(session_id)
+        # The shared watermark must stay in the creation-time domain used by
+        # the regular reconciliation; an edit timestamp must not hide a later part.
+        created_activity = _session_activity_max(conn, session_id) if settled else ceiling
         if user_count == 0:
             if settled and not dry_run:
                 # Settled and nothing renderable: mark the session processed.
-                session_entries[session_id] = {"watermark": activity_max}
+                session_entries[session_id] = {"watermark": max(watermark, created_activity)}
             # Unsettled: text may still land; the watermark stays untouched so
             # the run after it commits re-renders the session.
             continue
@@ -237,6 +269,8 @@ def export_opencode(
                 # (truncated transcript). Keep the bigger archive file and
                 # keep the session retryable; do not touch its watermark.
                 skipped_shrunk += 1
+                if fast:
+                    next_retries.add(session_id)
                 exported += 1
                 continue
             if existing_bytes != candidate_bytes:
@@ -248,7 +282,7 @@ def export_opencode(
         # Monotonic watermark: a settled export may advance up to the
         # session's message+part activity maximum; an unsettled one keeps the
         # prior value so the completing turn re-renders.
-        new_watermark = max(watermark, _session_activity_max(conn, session_id) if settled else ceiling)
+        new_watermark = max(watermark, created_activity)
         if wrote and not dry_run:
             output_path.write_bytes(candidate_bytes)
         if not dry_run:
@@ -259,6 +293,9 @@ def export_opencode(
         exported += 1
 
     conn.close()
+    if fast and not dry_run:
+        opencode_state["fast_through_ms"] = started
+        opencode_state["fast_retry_ids"] = sorted(next_retries)
     return {
         "source": "opencode",
         "scanned": scanned,

@@ -1,5 +1,10 @@
 ## Changelog
 
+### 2026-12-11
+
+- Added `--source diary` (OpenCode, Claude Code, Antigravity) and `--opencode-fast`. Fast mode selects OpenCode candidates by session activity timestamp before reading messages, with an independent run-start cursor, a 30-minute overlap, and pending transcript retries. Keep the regular scan as periodic reconciliation.
+- CLI writers sharing a state path now take a non-blocking lock on POSIX so a scheduled reconciliation and a quick refresh cannot overwrite each other's state.
+
 ### 2026-11-28
 
 - OpenCode reuses a lazy, in-memory archive ownership index for same-day lookups during each export. It preserves filename collision checks and reuses existing archives when sessions are retitled, without changing the on-disk state or Markdown format.

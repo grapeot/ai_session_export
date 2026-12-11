@@ -302,3 +302,7 @@ They export 7 days of real local data to a temp directory. Never enabled in CI.
 ```bash
 python -m pytest tests/ -v
 ```
+
+## Fast refresh for recent activity
+
+Run `python export_sessions.py --source diary --opencode-fast` with the same output root and state file as the regular exporter to refresh only OpenCode, Claude Code and Antigravity. The flag can also be used with `--source opencode`. Add `--dry-run` for a read-only count without advancing the cursor. The first fast run looks back two hours; later runs use their last pass start with a 30-minute overlap and retry incomplete candidate transcripts. OpenCode's session timestamp may lag message changes, so continue running the default export periodically for reconciliation. `--since-date` filters by session creation date and is not compatible with this mode.
